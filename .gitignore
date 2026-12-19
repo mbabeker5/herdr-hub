@@ -7,3 +7,5 @@
 !test_herdr_layout.py
 !codex_footer.py
 !test_codex_footer.py
+!hub_connector.py
+!test_hub_connector.py

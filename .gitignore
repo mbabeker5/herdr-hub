@@ -3,3 +3,7 @@
 !CLAUDE.md
 !.gitignore
 !herdr_layout.py
+!AGENTS.md
+!test_herdr_layout.py
+!codex_footer.py
+!test_codex_footer.py

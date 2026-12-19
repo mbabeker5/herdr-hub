@@ -1,36 +1,22 @@
 #!/usr/bin/env python3
-"""Snapshot and restore the whole Herdr layout: every workspace, tab, pane and agent.
+"""Snapshot Herdr and launch Codex workers.
 
-Why this exists. Restarting the Herdr server (after `herdr update`, or a crash)
-kills every pane process, so all the agents go with it. Rebuilding a dozen
-workspaces by hand is slow and the session ids are easy to lose. Snapshot before
-the restart, restore after, and every worker comes back in the same folder with
-the same conversation.
+Snapshot before restarting Herdr. Restore creates new spaces and tabs without
+changing focus. Restart replaces idle named workers in their existing panes.
+Only Codex session IDs can be resumed. Legacy workers start fresh. Use --fresh
+for a Codex worker when Herdr has no session ID and you want a new conversation.
 
 Usage
     python3 /Users/mtalib/workspace_repos/herdr_layout.py snapshot
     python3 /Users/mtalib/workspace_repos/herdr_layout.py restore
     python3 /Users/mtalib/workspace_repos/herdr_layout.py restart --dry-run
-    python3 /Users/mtalib/workspace_repos/herdr_layout.py restore
 
-    restore --fresh          start every agent with a clean context (no --resume)
+    restore --fresh          start every agent with a clean context
     restore --only a,b,c     restore just these agent names
     restore --include-hub    also recreate the workspace this script runs in
     snapshot -o PATH         write somewhere other than the default
 
 Default snapshot file: /Users/mtalib/.config/herdr/layout.json
-
-What restore does per workspace: `workspace create` with the original label and
-working directory, then `agent start` in the returned root pane, resuming that
-agent's session. A workspace with more than one tab gets a `tab create` per extra
-tab, each with its own agent. Everything runs with --no-focus so your focus does
-not jump around, and with --permission-mode bypassPermissions and --model opus, which is how these
-workers already run.
-
-`restart` is the lighter option and the one to reach for after a Claude Code
-update: it leaves every workspace, tab and pane exactly where it is and only
-replaces the agent processes, resuming each session. `restore` is for after the
-Herdr server itself has been stopped and the panes are gone.
 
 Restore is additive. It never closes anything. Run it against a fresh Herdr, or
 pass --only to bring back the few that died.
@@ -46,10 +32,6 @@ from pathlib import Path
 
 DEFAULT_FILE = Path.home() / ".config" / "herdr" / "layout.json"
 START_TIMEOUT_MS = 90000
-# Workers are pinned to Opus. A sub-agent inherits its parent's model unless the
-# Agent call sets one, and there is no settings.json key for a default sub-agent
-# model, so a worker left on a smaller model quietly spawns smaller sub-agents.
-AGENT_ARGS = ["--permission-mode", "bypassPermissions", "--model", "opus"]
 
 
 def herdr(*args, check=True):
@@ -128,12 +110,21 @@ def describe(data: dict) -> None:
         print(f"  {w['label']!r}: {', '.join(names) if names else 'no agents'}")
 
 
+def can_launch(agent: dict, fresh: bool) -> bool:
+    if not fresh and agent["kind"] == "codex" and not agent.get("session_id"):
+        print(f"    ! {agent['name']} skipped. Missing Codex session ID. "
+              "Use --fresh to start a new conversation.")
+        return False
+    return True
+
+
 def start_agent(agent: dict, pane_id: str, fresh: bool, dry: bool) -> bool:
-    cmd = ["agent", "start", agent["name"], "--kind", agent["kind"],
-           "--pane", pane_id, "--timeout", str(START_TIMEOUT_MS), "--"]
-    cmd += AGENT_ARGS
-    if not fresh and agent.get("session_id"):
-        cmd += ["--resume", agent["session_id"]]
+    if not can_launch(agent, fresh):
+        return False
+    cmd = ["agent", "start", agent["name"], "--kind", "codex",
+           "--pane", pane_id, "--timeout", str(START_TIMEOUT_MS)]
+    if not fresh and agent["kind"] == "codex":
+        cmd += ["--", "resume", agent["session_id"]]
     if dry:
         print("    herdr " + " ".join(cmd))
         return True
@@ -146,7 +137,7 @@ def start_agent(agent: dict, pane_id: str, fresh: bool, dry: bool) -> bool:
     return True
 
 
-def restore(data: dict, fresh: bool, dry: bool, only: set, include_hub: bool) -> None:
+def restore(data: dict, fresh: bool, dry: bool, only: set, include_hub: bool) -> int:
     here = os.environ.get("HERDR_WORKSPACE_ID")
     ok = failed = 0
 
@@ -158,13 +149,13 @@ def restore(data: dict, fresh: bool, dry: bool, only: set, include_hub: bool) ->
 
         wanted = [(t, p) for t in w["tabs"] for p in t["panes"]
                   if p["agent"] and (not only or p["agent"]["name"] in only)]
-        if only and not wanted:
-            continue
+        valid = [(t, p) for t, p in wanted if can_launch(p["agent"], fresh)]
+        failed += len(wanted) - len(valid)
+        wanted = valid
         if not wanted:
             continue
 
-        first_cwd = next((p["cwd"] or p["agent"]["cwd"]
-                          for t in w["tabs"] for p in t["panes"] if p["agent"]), None)
+        first_cwd = wanted[0][1]["cwd"] or wanted[0][1]["agent"]["cwd"]
         print(f"- {w['label']!r}")
 
         if dry:
@@ -208,53 +199,47 @@ def restore(data: dict, fresh: bool, dry: bool, only: set, include_hub: bool) ->
 
     print(f"\n{ok} started, {failed} failed."
           + ("  (dry run, nothing was created)" if dry else ""))
+    return int(failed > 0)
 
 
 def live_agents():
     """Current agents from the server, which is truer than the snapshot."""
     res = herdr("agent", "list")
-    return res["agents"] if res else []
+    if res is None:
+        raise RuntimeError("Cannot verify live Herdr agents. Stopping.")
+    return res["agents"]
 
 
 def restart_one(a: dict, fresh: bool, dry: bool) -> bool:
-    """Quit the agent in its pane and start it again in the same pane.
-
-    Layout is untouched: same workspace, same tab, same pane. Only the agent
-    process is replaced, which is what picks up a Claude Code update. The name
-    is cleared when the old process exits, so it is free to reuse.
-    """
+    """Replace an idle named worker in place, preserving known Codex sessions."""
     name, pane = a["name"], a["pane_id"]
-    session = (a.get("agent_session") or {}).get("value")
-    kind = a["agent"]
-
+    agent = {"name": name, "kind": a["agent"],
+             "session_id": (a.get("agent_session") or {}).get("value")}
+    if not can_launch(agent, fresh):
+        return False
+    keys = ["ctrl+d"] if a["agent"] == "codex" else ["ctrl+c", "ctrl+c"]
     if dry:
-        print(f"    herdr agent send-keys {name} ctrl+c ctrl+c")
-        print(f"    herdr agent start {name} --kind {kind} --pane {pane} "
-              f"--timeout {START_TIMEOUT_MS} -- " + " ".join(AGENT_ARGS)
-              + ("" if fresh or not session else f" --resume {session}"))
-        return True
+        print(f"    herdr agent send-keys {name} " + " ".join(keys))
+        return start_agent(agent, pane, fresh, dry)
 
-    herdr("agent", "send-keys", name, "ctrl+c", check=False)
-    time.sleep(0.6)
-    herdr("agent", "send-keys", name, "ctrl+c", check=False)
-
-    # Wait for the pane to drop back to a shell prompt. The name disappears
-    # from the agent list once the old process is gone.
+    current = (herdr("agent", "get", name) or {}).get("agent")
+    if not current or current.get("agent_status") not in ("idle", "done") or any(
+            current.get(k) != a.get(k) for k in ("pane_id", "terminal_id", "agent", "agent_session")):
+        print(f"    ! {name} changed or is unavailable, left alone")
+        return False
+    if herdr("agent", "send-keys", name, *keys) is None:
+        return False
     for _ in range(40):
         time.sleep(0.5)
-        if name not in {x["name"] for x in live_agents()}:
-            break
-    else:
-        print(f"    ! {name} did not exit, left alone")
-        return False
-
-    return start_agent({"name": name, "kind": kind, "session_id": session},
-                       pane, fresh, dry)
+        if not any(x["pane_id"] == pane for x in live_agents()):
+            return start_agent(agent, pane, fresh, dry)
+    print(f"    ! {name} did not exit, left alone")
+    return False
 
 
-def restart(fresh: bool, dry: bool, only: set, include_self: bool) -> None:
+def restart(fresh: bool, dry: bool, only: set, include_self: bool) -> int:
     here = os.environ.get("HERDR_PANE_ID")
-    agents = live_agents()
+    agents = [a for a in live_agents() if a.get("name")]
     ok = failed = 0
 
     for a in sorted(agents, key=lambda x: x["name"]):
@@ -264,8 +249,8 @@ def restart(fresh: bool, dry: bool, only: set, include_self: bool) -> None:
             print(f"- {a['name']}: skipped, this script is running in it. "
                   f"Restart it from a shell outside Herdr, or with --include-self.")
             continue
-        if a["agent_status"] == "working":
-            print(f"- {a['name']}: skipped, it is mid-turn. Re-run for it later.")
+        if a["agent_status"] not in ("idle", "done"):
+            print(f"- {a['name']}: skipped, it is not idle. Re-run for it later.")
             continue
         print(f"- {a['name']} ({a['pane_id']})")
         if restart_one(a, fresh, dry):
@@ -275,6 +260,7 @@ def restart(fresh: bool, dry: bool, only: set, include_self: bool) -> None:
 
     print(f"\n{ok} restarted, {failed} failed."
           + ("  (dry run, nothing was touched)" if dry else ""))
+    return int(failed > 0)
 
 
 def main() -> int:
@@ -288,7 +274,7 @@ def main() -> int:
     r = sub.add_parser("restore", help="recreate the layout from a file")
     r.add_argument("-f", "--file", type=Path, default=DEFAULT_FILE)
     r.add_argument("--fresh", action="store_true",
-                   help="start agents with a clean context instead of --resume")
+                   help="start agents with a clean context instead of resuming")
     r.add_argument("--dry-run", action="store_true", help="print commands only")
     r.add_argument("--only", default="", help="comma separated agent names")
     r.add_argument("--include-hub", action="store_true",
@@ -296,7 +282,7 @@ def main() -> int:
 
     x = sub.add_parser("restart", help="quit and restart agents in their existing panes")
     x.add_argument("--fresh", action="store_true",
-                   help="start with a clean context instead of --resume")
+                   help="start with a clean context instead of resuming")
     x.add_argument("--dry-run", action="store_true", help="print commands only")
     x.add_argument("--only", default="", help="comma separated agent names")
     x.add_argument("--include-self", action="store_true",
@@ -311,9 +297,8 @@ def main() -> int:
         return 0
 
     if a.cmd == "restart":
-        restart(a.fresh, a.dry_run,
-                {x.strip() for x in a.only.split(",") if x.strip()}, a.include_self)
-        return 0
+        return restart(a.fresh, a.dry_run,
+                       {x.strip() for x in a.only.split(",") if x.strip()}, a.include_self)
 
     if not a.file.is_file():
         print(f"No snapshot at {a.file}. Run the snapshot command first.")
@@ -321,9 +306,8 @@ def main() -> int:
     data = json.loads(a.file.read_text())
     describe(data)
     print()
-    restore(data, a.fresh, a.dry_run,
-            {x.strip() for x in a.only.split(",") if x.strip()}, a.include_hub)
-    return 0
+    return restore(data, a.fresh, a.dry_run,
+                   {x.strip() for x in a.only.split(",") if x.strip()}, a.include_hub)
 
 
 if __name__ == "__main__":

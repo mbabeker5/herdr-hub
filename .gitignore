@@ -9,3 +9,8 @@
 !test_codex_footer.py
 !hub_connector.py
 !test_hub_connector.py
+
+!personal-git.inc
+!personal-hooks/
+!personal-hooks/pre-push
+!test_personal_push.sh

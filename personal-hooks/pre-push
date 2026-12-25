@@ -1,0 +1,20 @@
+#!/bin/sh
+# Git supplies the resolved push URL as the second argument.
+set -eu
+case "$2" in
+  git@github.com:mbabeker5/*|ssh://git@github.com/mbabeker5/*)
+    repo=${2##*/}
+    case "$repo" in ''|.|..|*[!a-zA-Z0-9._-]*) exit 1 ;; esac
+    case "${2%/*}" in git@github.com:mbabeker5|ssh://git@github.com/mbabeker5) ;; *) exit 1 ;; esac
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -T git@github.com </dev/null 2>&1 | grep -q '^Hi mbabeker5! '; then
+      echo 'Personal push blocked. Could not verify mbabeker5 via SSH.' >&2
+      exit 1
+    fi ;;
+  /*|./*|../*|file:///*) ;;
+  *) echo 'Personal push blocked. Use git@github.com:mbabeker5/<repo>.git.' >&2; exit 1 ;;
+esac
+# Preserve any repository-specific pre-push check.
+local_hook="$(git rev-parse --git-common-dir)/hooks/pre-push"
+if [ -x "$local_hook" ] && ! [ "$local_hook" -ef "$0" ]; then
+  exec "$local_hook" "$@"
+fi
